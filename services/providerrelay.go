@@ -61,6 +61,7 @@ type ProviderRelayService struct {
 	proxyClients        map[string]*http.Client
 	proxyClientLastUsed map[string]time.Time
 	httpClient          *http.Client
+	modelsCatalogCache  modelsCatalogCache
 	concurrencyLimiter  *ProviderConcurrencyLimiter
 	server              *http.Server
 	addr                string
@@ -5203,16 +5204,26 @@ func ReplaceModelInRequestBody(bodyBytes []byte, newModel string) ([]byte, error
 	return modified, nil
 }
 
+const (
+	modelsRequestTimeout      = 3 * time.Second
+	modelsProviderTimeout     = 2 * time.Second
+	maxModelsResponseBodySize = 4 << 20
+)
+
+var errModelsFetchTimeout = errors.New("models discovery timed out")
+
 type modelsProviderResponse struct {
-	statusCode  int
-	header      http.Header
-	contentType string
-	body        []byte
+	statusCode    int
+	header        http.Header
+	contentType   string
+	body          []byte
+	discoveryOnly bool
 }
 
 type modelsListEntry struct {
-	id   string
-	body json.RawMessage
+	id    string
+	body  json.RawMessage
+	codex bool
 }
 
 type modelsListEnvelope struct {
@@ -5317,14 +5328,24 @@ func mapModelsListForProvider(entries []modelsListEntry, provider Provider) ([]m
 		}
 		body := entry.body
 		if modelID != entry.id {
-			updated, err := sjson.SetBytes(body, "id", modelID)
+			idField := "id"
+			if entry.codex {
+				idField = "slug"
+			}
+			updated, err := sjson.SetBytes(body, idField, modelID)
 			if err != nil {
 				return fmt.Errorf("failed to expose mapped model %q: %w", modelID, err)
 			}
 			body = updated
+			if entry.codex && gjson.GetBytes(body, "display_name").String() == entry.id {
+				body, err = sjson.SetBytes(body, "display_name", modelID)
+				if err != nil {
+					return err
+				}
+			}
 		}
 		seen[modelID] = struct{}{}
-		mapped = append(mapped, modelsListEntry{id: modelID, body: body})
+		mapped = append(mapped, modelsListEntry{id: modelID, body: body, codex: entry.codex})
 		return nil
 	}
 
@@ -5368,11 +5389,11 @@ func mergeModelsFetchResults(results []modelsFetchResult) []modelsListEntry {
 	return merged
 }
 
-func applyModelsMappingToResponse(response *modelsProviderResponse, provider Provider) error {
-	if response == nil || len(provider.ModelMapping) == 0 {
+func applyModelsMappingToResponse(response *modelsProviderResponse, provider Provider, catalog bool) error {
+	if response == nil || (!catalog && len(provider.ModelMapping) == 0) {
 		return nil
 	}
-	entries, err := parseModelsList(response.body)
+	entries, err := parseRequestedModelsList(response.body, catalog)
 	if err != nil {
 		return err
 	}
@@ -5380,7 +5401,10 @@ func applyModelsMappingToResponse(response *modelsProviderResponse, provider Pro
 	if err != nil {
 		return err
 	}
-	body, err := marshalModelsList(entries)
+	if catalog {
+		entries = filterModelsCatalogEntries(entries, provider)
+	}
+	body, err := marshalRequestedModelsList(entries, catalog)
 	if err != nil {
 		return fmt.Errorf("failed to encode mapped models response: %w", err)
 	}
@@ -5502,6 +5526,22 @@ func (prs *ProviderRelayService) fetchModelsFromProvider(
 	provider Provider,
 	logPrefix string,
 ) (*modelsProviderResponse, error) {
+	if !isModelsCatalogQuery(rawQuery) {
+		return prs.requestModelsFromProvider(ctx, inboundHeaders, rawQuery, provider, logPrefix)
+	}
+	return prs.fetchModelsCatalog(ctx, inboundHeaders, rawQuery, provider, logPrefix)
+}
+
+func (prs *ProviderRelayService) requestModelsFromProvider(
+	ctx context.Context,
+	inboundHeaders http.Header,
+	rawQuery string,
+	provider Provider,
+	logPrefix string,
+) (*modelsProviderResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, modelsProviderTimeout)
+	defer cancel()
+
 	endpoint := strings.TrimSpace(provider.ModelsEndpoint)
 	if endpoint == "" {
 		endpoint = "/v1/models"
@@ -5546,6 +5586,9 @@ func (prs *ProviderRelayService) fetchModelsFromProvider(
 		req.Header = cloneHeaders(headers)
 		client, _, clientErr := prs.requestClient(ctx)
 		if clientErr != nil {
+			if ctx.Err() != nil {
+				return nil, modelsFetchContextError(ctx, clientErr)
+			}
 			if proxyErr, ok := isProxyRequestError(clientErr); ok {
 				prs.proxyManager.InvalidateProxy(proxyErr.PoolKey, proxyErr.Node)
 			}
@@ -5561,14 +5604,14 @@ func (prs *ProviderRelayService) fetchModelsFromProvider(
 		if err == nil {
 			break
 		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return nil, modelsFetchContextError(ctx, err)
+		}
 		if proxyErr, ok := isProxyRequestError(err); ok {
 			prs.proxyManager.InvalidateProxy(proxyErr.PoolKey, proxyErr.Node)
 			if attempt == 0 {
 				continue
 			}
-		}
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return nil, fmt.Errorf("%w: %v", errClientAbort, err)
 		}
 		fmt.Printf("[%s] ✗ 请求失败: %s | 错误: %v\n", logPrefix, provider.Name, err)
 		return nil, fmt.Errorf("request failed: %w", err)
@@ -5578,13 +5621,16 @@ func (prs *ProviderRelayService) fetchModelsFromProvider(
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsResponseBodySize+1))
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return nil, fmt.Errorf("%w: %v", errClientAbort, err)
+			return nil, modelsFetchContextError(ctx, err)
 		}
 		fmt.Printf("[%s] ✗ 读取响应失败: %s | 错误: %v\n", logPrefix, provider.Name, err)
 		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	if len(body) > maxModelsResponseBodySize {
+		return nil, errors.New("models response exceeds size limit")
 	}
 
 	return &modelsProviderResponse{
@@ -5593,6 +5639,13 @@ func (prs *ProviderRelayService) fetchModelsFromProvider(
 		contentType: resp.Header.Get("Content-Type"),
 		body:        body,
 	}, nil
+}
+
+func modelsFetchContextError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %v", errModelsFetchTimeout, err)
+	}
+	return fmt.Errorf("%w: %v", errClientAbort, err)
 }
 
 func (prs *ProviderRelayService) fetchManagedModelsFromProviders(
@@ -5605,31 +5658,40 @@ func (prs *ProviderRelayService) fetchManagedModelsFromProviders(
 		return results
 	}
 
-	ctx := c.Request.Context()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), modelsProviderTimeout)
+	defer cancel()
 	headers := cloneHeaders(c.Request.Header)
 	rawQuery := c.Request.URL.RawQuery
-	var wg sync.WaitGroup
-	wg.Add(len(providers))
+	catalog := isModelsCatalogQuery(rawQuery)
+	type indexedResult struct {
+		index  int
+		result modelsFetchResult
+	}
+	completed := make(chan indexedResult, len(providers))
 	for index, provider := range providers {
-		index := index
-		provider := provider
-		go func() {
-			defer wg.Done()
+		results[index] = modelsFetchResult{provider: provider, err: errModelsFetchTimeout}
+		go func(index int, provider Provider) {
 			result := modelsFetchResult{provider: provider}
 			result.response, result.err = prs.fetchModelsFromProvider(ctx, headers, rawQuery, provider, logPrefix)
-			if result.err == nil && result.response != nil &&
-				result.response.statusCode >= http.StatusOK && result.response.statusCode < http.StatusMultipleChoices {
-				entries, err := parseModelsList(result.response.body)
-				if err == nil {
-					entries, err = mapModelsListForProvider(entries, provider)
-				}
-				result.entries = entries
-				result.err = err
-			}
-			results[index] = result
-		}()
+			prepareModelsFetchResult(&result, catalog)
+			completed <- indexedResult{index: index, result: result}
+		}(index, provider)
 	}
-	wg.Wait()
+	for remaining := len(providers); remaining > 0; remaining-- {
+		select {
+		case finished := <-completed:
+			results[finished.index] = finished.result
+		case <-ctx.Done():
+			for {
+				select {
+				case finished := <-completed:
+					results[finished.index] = finished.result
+				default:
+					return results
+				}
+			}
+		}
+	}
 	return results
 }
 
@@ -5641,6 +5703,7 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 	logPrefix string,
 ) error {
 	fmt.Printf("[%s] 收到 /v1/models 请求, kind=%s\n", logPrefix, kind)
+	catalog := isModelsCatalogQuery(c.Request.URL.RawQuery)
 
 	candidates := modelsPlatformCandidates(c, kind)
 	if len(candidates) == 0 {
@@ -5653,6 +5716,7 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 	var sawPoolResolved bool
 	var sawAccountPoolFailure bool
 	var sawAccountPoolUnavailable bool
+	var sawModelsTimeout bool
 	var scheduleClosedErr error
 	var modelsStickyRequests []*accountPoolStickyRequest
 	defer func() {
@@ -5717,11 +5781,19 @@ candidateLoop:
 
 				for index := range results {
 					result := &results[index]
+					if catalog && errors.Is(result.err, errModelsFetchTimeout) && c.Request.Context().Err() == nil {
+						if fallback := localModelsCatalog(result.provider); fallback != nil {
+							result.response, result.err = fallback, nil
+							prepareModelsFetchResult(result, true)
+						}
+					}
 					if result.err == nil && result.response != nil &&
 						result.response.statusCode >= http.StatusOK && result.response.statusCode < http.StatusMultipleChoices {
 						successCount++
 						fmt.Printf("[%s] ✓ 成功: %s | HTTP %d\n", logPrefix, result.provider.Name, result.response.statusCode)
-						prs.recordProviderSuccessForUser(plan.userID, candidate, plan.poolID, result.provider)
+						if !result.response.discoveryOnly {
+							prs.recordProviderSuccessForUser(plan.userID, candidate, plan.poolID, result.provider)
+						}
 						continue
 					}
 
@@ -5732,7 +5804,7 @@ candidateLoop:
 					fmt.Printf("[%s][WARN] Provider %s 模型列表失败: %v\n", logPrefix, result.provider.Name, result.err)
 					_, proxyFailure := isProxyRequestError(result.err)
 					blacklistedAfterFailure := false
-					if !proxyFailure {
+					if !proxyFailure && !errors.Is(result.err, errModelsFetchTimeout) {
 						blacklistedAfterFailure = prs.recordProviderFailureForUser(
 							plan.userID, candidate, plan.poolID, plan.pool, result.provider, result.err.Error(),
 						)
@@ -5754,12 +5826,12 @@ candidateLoop:
 					return fmt.Errorf("%w: %v", errClientAbort, c.Request.Context().Err())
 				}
 				if successCount > 0 {
-					body, err := marshalModelsList(mergeModelsFetchResults(results))
+					body, err := marshalRequestedModelsList(mergeModelsFetchResults(results), catalog)
 					if err != nil {
 						c.JSON(http.StatusBadGateway, gin.H{"error": "failed to encode models response"})
 						return err
 					}
-					c.Data(http.StatusOK, "application/json", body)
+					writeRequestedModelsBody(c, body, catalog)
 					return nil
 				}
 				if allFailuresBlacklisted {
@@ -5774,6 +5846,10 @@ candidateLoop:
 				if firstFailureResponse != nil {
 					writeModelsProviderResponse(c, firstFailureResponse)
 					return firstFailureErr
+				}
+				if errors.Is(firstFailureErr, errModelsFetchTimeout) {
+					sawModelsTimeout = true
+					continue candidateLoop
 				}
 				c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("请求失败: %v", firstFailureErr)})
 				return firstFailureErr
@@ -5791,15 +5867,31 @@ candidateLoop:
 					scheduleClosedErr = fetchErr
 					continue candidateLoop
 				}
+				if errors.Is(fetchErr, errModelsFetchTimeout) {
+					if c.Request.Context().Err() != nil {
+						return fetchErr
+					}
+					sawModelsTimeout = true
+					lastErr = fetchErr
+					continue
+				}
 				if fetchErr == nil && response != nil && response.statusCode >= http.StatusOK && response.statusCode < http.StatusMultipleChoices {
 					if !accountPool {
-						fetchErr = applyModelsMappingToResponse(response, provider)
+						fetchErr = applyModelsMappingToResponse(response, provider, catalog)
+					} else if catalog {
+						fetchErr = applyModelsMappingToResponse(response, Provider{}, true)
 					}
 				}
 				if fetchErr == nil && response != nil && response.statusCode >= http.StatusOK && response.statusCode < http.StatusMultipleChoices {
 					fmt.Printf("[%s] ✓ 成功: %s | HTTP %d\n", logPrefix, provider.Name, response.statusCode)
-					prs.recordProviderSuccessForUser(plan.userID, candidate, plan.poolID, provider)
-					writeModelsProviderResponse(c, response)
+					if !response.discoveryOnly {
+						prs.recordProviderSuccessForUser(plan.userID, candidate, plan.poolID, provider)
+					}
+					if catalog {
+						writeRequestedModelsBody(c, response.body, true)
+					} else {
+						writeModelsProviderResponse(c, response)
+					}
 					return nil
 				}
 
@@ -5869,6 +5961,10 @@ candidateLoop:
 		writeAccountPoolScheduleClosed(c, scheduleClosedErr, nil)
 		return scheduleClosedErr
 	}
+	if sawModelsTimeout {
+		writeModelsTimeout(c)
+		return errModelsFetchTimeout
+	}
 	if sawAccountPoolFailure {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "号池中所有可用账号均请求失败，请稍后重试"})
 		return lastErr
@@ -5893,8 +5989,22 @@ candidateLoop:
 // 将请求转发到 relay key 绑定池子中当前可用的 provider，并注入 API Key。
 func (prs *ProviderRelayService) modelsHandler(kind string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		clientContext := c.Request.Context()
+		ctx, cancel := context.WithTimeout(clientContext, modelsRequestTimeout)
+		defer cancel()
+		ctx = context.WithValue(ctx, modelsCatalogRelayKeyContextKey{}, relayKeyIDFromContext(c))
+		c.Request = c.Request.WithContext(ctx)
 		_ = prs.forwardModelsRequest(c, kind, "Models")
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && clientContext.Err() == nil && !c.Writer.Written() {
+			writeModelsTimeout(c)
+		}
 	}
+}
+
+func writeModelsTimeout(c *gin.Context) {
+	c.JSON(http.StatusGatewayTimeout, gin.H{"error": gin.H{
+		"type": "upstream_timeout", "code": "models_timeout", "message": "model discovery exceeded its time budget",
+	}})
 }
 
 // estimateInputTokens 在本地估算 Anthropic Messages 请求的输入 token 数。
