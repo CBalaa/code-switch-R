@@ -138,3 +138,33 @@ func TestCostServiceSettingsPersistPerUserAndNormalizeModels(t *testing.T) {
 		t.Fatalf("settings path = %q, want %q", got, want)
 	}
 }
+
+func TestCostServiceTodayUsageByKey(t *testing.T) {
+	setupCostServiceTestDB(t)
+	for _, row := range []map[string]any{
+		{"user_id": "u1", "relay_key_id": "k1", "input_tokens": 17},
+		{"user_id": "u1", "relay_key_id": "k2"},
+		{"user_id": "u1"},
+		{"user_id": "u2", "relay_key_id": "k1"},
+		{"user_id": "u1", "relay_key_id": "k1", "provider": "other"},
+		{"user_id": "u1", "relay_key_id": "k1", "platform": "openai-chat"},
+	} {
+		insertCostLog(t, row)
+	}
+	cs := NewCostService()
+	for _, tc := range []struct {
+		id            string
+		count, tokens int64
+	}{{"k1", 1, 17}, {"", 3, 2017}, {"unknown", 0, 0}} {
+		items, err := cs.TodayUsageForUserByKey("u1", "claude", "provider-a", tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.count == 0 && len(items) == 0 {
+			continue
+		}
+		if len(items) != 1 || items[0].TotalRequests != tc.count || items[0].InputTokens != tc.tokens {
+			t.Errorf("key %q: unexpected totals %+v", tc.id, items)
+		}
+	}
+}

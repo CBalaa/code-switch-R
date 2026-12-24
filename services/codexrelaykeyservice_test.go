@@ -87,3 +87,21 @@ func TestResolveRelayKeyUsageWindowRejectsInvalidCustomRange(t *testing.T) {
 		t.Fatal("expected invalid custom range to fail")
 	}
 }
+
+func TestRelayKeyUsageFiltersExactTimeWindowAndKey(t *testing.T) {
+	setupCostServiceTestDB(t)
+	for _, row := range []struct{ id, at string }{
+		{"a", "10:01:59"}, {"a", "10:02:00"}, {"b", "10:03:00"}, {"a", "10:12:00"},
+	} {
+		insertCostLog(t, map[string]any{
+			"relay_key_id": row.id, "created_at": "2026-06-09 " + row.at,
+		})
+	}
+	stats, err := NewCodexRelayKeyService().GetUsageStats("a", "custom", "2026-06-09T10:02:00Z", "2026-06-09T10:12:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TotalCalls != 1 || stats.TotalTokens != 15000 || len(stats.Points) == 0 || stats.Points[0].Calls != 1 {
+		t.Fatalf("unexpected usage: %+v", stats)
+	}
+}

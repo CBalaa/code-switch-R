@@ -36,6 +36,10 @@
           </option>
         </select>
       </div>
+      <div class="filter-field">
+        <label for="costs-key-filter">{{ t('keys.filter') }}</label>
+        <RelayKeyFilter id="costs-key-filter" v-model="filters.keyId" :keys="keys" data-testid="costs-key-filter" />
+      </div>
       <BaseButton type="submit" :disabled="loading" data-testid="costs-query">
         {{ t('components.costs.query') }}
       </BaseButton>
@@ -181,6 +185,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import RelayKeyFilter from '../common/RelayKeyFilter.vue'
+import { listCodexRelayKeys, type CodexRelayKeyListItem } from '../../services/adminAuth'
 import BaseButton from '../common/BaseButton.vue'
 import BaseInput from '../common/BaseInput.vue'
 import BaseModal from '../common/BaseModal.vue'
@@ -215,7 +221,8 @@ const providerOptions = ref<string[]>([])
 const COST_PROVIDER_PLATFORMS: LogPlatform[] = ['claude', 'openai-responses', 'openai-chat', 'openai-images']
 type ModelPriceDraft = { id: string; model: string; input: string; output: string; cache_read: string }
 const modelPriceDrafts = ref<ModelPriceDraft[]>([])
-const filters = reactive<{ platform: LogPlatform | ''; provider: string }>({ platform: '', provider: '' })
+const keys = ref<CodexRelayKeyListItem[]>([])
+const filters = reactive({ platform: '' as LogPlatform | '', provider: '', keyId: '' })
 let isUnmounted = false
 let providerLoadVersion = 0
 let settingsLoadVersion = 0
@@ -394,14 +401,16 @@ const runCostQuery = async () => {
 
   const requestedPlatform = filters.platform
   const requestedProvider = filters.provider
+  const requestedKeyId = filters.keyId
   loading.value = true
   costQueryPromise = (async () => {
     try {
-      const nextUsage = await fetchTodayCostUsage(requestedPlatform, requestedProvider)
+      const nextUsage = await fetchTodayCostUsage(requestedPlatform, requestedProvider, requestedKeyId)
       if (
         isUnmounted
         || requestedPlatform !== filters.platform
         || requestedProvider !== filters.provider
+        || requestedKeyId !== filters.keyId
       ) return
 
       usageItems.value = nextUsage
@@ -411,6 +420,7 @@ const runCostQuery = async () => {
         !isUnmounted
         && requestedPlatform === filters.platform
         && requestedProvider === filters.provider
+        && requestedKeyId === filters.keyId
       ) {
         showToast(error?.message || t('components.costs.loadFailed'), 'error')
       }
@@ -527,13 +537,19 @@ watch(() => filters.platform, () => {
   void loadProviders()
 })
 
-watch(() => filters.provider, () => {
-  clearUsageResults()
-})
+watch([() => filters.provider, () => filters.keyId], clearUsageResults)
+
+const loadKeys = async () => {
+  try {
+    keys.value = await listCodexRelayKeys()
+  } catch {
+    if (!isUnmounted) showToast(t('auth.security.loadKeysFailed'), 'error')
+  }
+}
 
 onMounted(async () => {
   isUnmounted = false
-  await Promise.all([loadSettings(), loadProviders()])
+  await Promise.all([loadSettings(), loadProviders(), loadKeys()])
 })
 
 onUnmounted(() => {

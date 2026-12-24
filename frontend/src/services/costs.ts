@@ -51,7 +51,9 @@ export const costModelKey = (platform: string, provider: string, model: string):
 export const fetchTodayCostUsage = async (
   platform: LogPlatform | '' = '',
   provider = '',
+  relayKeyId = '',
 ): Promise<CostUsageItem[]> => {
+  if (relayKeyId) return Call.ByName(`${SERVICE}.TodayUsageByKey`, platform, provider, relayKeyId)
   return Call.ByName(`${SERVICE}.TodayUsage`, platform, provider)
 }
 

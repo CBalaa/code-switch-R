@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Chart,
@@ -27,6 +27,7 @@ import {
 import { extractErrorMessage } from '../../utils/error'
 import { showToast } from '../../utils/toast'
 import { notifyRelayKeysUpdated } from '../../events/relayKeys'
+import RelayKeyFilter from '../common/RelayKeyFilter.vue'
 import BaseModal from '../common/BaseModal.vue'
 
 Chart.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend)
@@ -66,6 +67,10 @@ const chartColors = [
 const keys = ref<CodexRelayKeyListItem[]>([])
 const activeTab = ref<KeyTab>('management')
 const selectedKeyId = ref('')
+const usageKeys = computed(() => selectedKeyId.value
+  ? keys.value.filter((key) => key.id === selectedKeyId.value)
+  : keys.value)
+let usageVersion = 0
 const keysLoading = ref(false)
 const keyBusyId = ref('')
 const createBusy = ref(false)
@@ -152,8 +157,8 @@ const loadKeys = async () => {
   keysLoading.value = true
   try {
     keys.value = await listCodexRelayKeys()
-    if (!selectedKeyId.value || !keys.value.some((key) => key.id === selectedKeyId.value)) {
-      selectedKeyId.value = keys.value[0]?.id ?? ''
+    if (selectedKeyId.value && !keys.value.some((key) => key.id === selectedKeyId.value)) {
+      selectedKeyId.value = ''
     }
   } catch (error) {
     showToast(extractErrorMessage(error, t('auth.security.loadKeysFailed')), 'error')
@@ -163,10 +168,10 @@ const loadKeys = async () => {
 }
 
 const loadUsage = async () => {
-  if (keys.value.length === 0) {
-    usageStatsByKey.value = {}
-    return
-  }
+  const version = ++usageVersion
+  usageStatsByKey.value = {}
+  usageLoading.value = false
+  if (!usageKeys.value.length) return
 
   let start: string | undefined
   let end: string | undefined
@@ -184,16 +189,17 @@ const loadUsage = async () => {
   usageLoading.value = true
   try {
     const entries = await Promise.all(
-      keys.value.map(async (key) => {
+      usageKeys.value.map(async (key) => {
         const stats = await fetchCodexRelayKeyUsage(key.id, usageRange.value, start, end)
         return [key.id, stats] as const
       }),
     )
-    usageStatsByKey.value = Object.fromEntries(entries)
+    if (version === usageVersion) usageStatsByKey.value = Object.fromEntries(entries)
   } catch (error) {
+    if (version !== usageVersion) return
     showToast(extractErrorMessage(error, t('keys.errors.loadUsage')), 'error')
   } finally {
-    usageLoading.value = false
+    if (version === usageVersion) usageLoading.value = false
   }
 }
 
@@ -207,7 +213,6 @@ const handleCreateKey = async () => {
     await loadKeys()
     notifyRelayKeysUpdated()
     selectedKeyId.value = createdKey.value.id
-    await loadUsage()
     showToast(t('auth.security.createSuccess'), 'success')
   } catch (error) {
     showToast(extractErrorMessage(error, t('auth.security.createFailed')), 'error')
@@ -291,7 +296,6 @@ const confirmDeleteKey = async () => {
     }
     await loadKeys()
     notifyRelayKeysUpdated()
-    await loadUsage()
     showToast(t('auth.security.deleteSuccess'), 'success')
   } catch (error) {
     showToast(extractErrorMessage(error, t('auth.security.deleteFailed')), 'error')
@@ -313,14 +317,14 @@ const handleApplyCustomUsageRange = () => {
 }
 
 const chartData = computed(() => {
-  const firstStats = keys.value
+  const firstStats = usageKeys.value
     .map((key) => usageStatsByKey.value[key.id])
     .find((stats) => stats?.points?.length)
   const points = firstStats?.points ?? []
   const buckets = points.map((point) => point.bucket || point.label)
   return {
     labels: points.map((point) => formatUsageBucketLabel(point.bucket || point.label)),
-    datasets: keys.value.map((key, index) => {
+    datasets: usageKeys.value.map((key, index) => {
       const stats = usageStatsByKey.value[key.id]
       const color = chartColors[index % chartColors.length]
       return {
@@ -369,10 +373,17 @@ const chartOptions: ChartOptions<'line'> = {
   },
 }
 
-onMounted(async () => {
-  await loadKeys()
-  await loadUsage()
+const viewUsage = (id: string) => {
+  selectedKeyId.value = id
+  activeTab.value = 'usage'
+}
+
+watch([activeTab, usageKeys], () => {
+  if (activeTab.value === 'usage') void loadUsage()
+  else usageVersion++
 })
+
+onMounted(loadKeys)
 </script>
 
 <template>
@@ -460,8 +471,8 @@ onMounted(async () => {
             :data-key-id="key.id"
             :data-testid="'key-row-' + key.id"
             @click="selectedKeyId = key.id"
-            @keydown.enter.prevent="selectedKeyId = key.id"
-            @keydown.space.prevent="selectedKeyId = key.id"
+            @keydown.enter.self.prevent="selectedKeyId = key.id"
+            @keydown.space.self.prevent="selectedKeyId = key.id"
           >
             <div class="key-main">
               <template v-if="renameKeyId === key.id">
@@ -488,6 +499,9 @@ onMounted(async () => {
                 <button class="ghost-btn" @click="cancelRename">{{ t('common.cancel') }}</button>
               </template>
               <template v-else>
+                <button class="secondary-btn" type="button" data-testid="key-view-usage" @click="viewUsage(key.id)">
+                  {{ t('keys.viewUsage') }}
+                </button>
                 <button
                   class="secondary-btn"
                   type="button"
@@ -536,9 +550,10 @@ onMounted(async () => {
         <div class="panel-heading usage-heading">
           <div>
             <h2>{{ t('keys.usage') }}</h2>
-            <p>{{ t('keys.usageAllKeys') }}</p>
+            <p v-if="!selectedKeyId">{{ t('keys.usageAllKeys') }}</p>
           </div>
           <div class="usage-controls">
+            <RelayKeyFilter v-model="selectedKeyId" :keys="keys" data-testid="keys-usage-filter" />
             <div class="range-tabs" role="group" :aria-label="t('keys.usage')">
               <button
                 v-for="range in ranges"
@@ -857,6 +872,10 @@ button:disabled {
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.usage-heading h2 {
+  white-space: nowrap;
 }
 
 .usage-heading {
