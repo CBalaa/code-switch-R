@@ -456,13 +456,12 @@ func (s *CodexRelayKeyService) GetUsageStatsForUser(userID string, id string, ra
 	if err != nil {
 		return nil, err
 	}
-	queryEnd := end
+	bucketStart := start.Truncate(step)
 	bucketEnd := end.Truncate(step)
-	start = start.Truncate(step)
 
 	points := make([]CodexRelayKeyUsagePoint, 0)
 	pointByUnix := make(map[int64]int)
-	for bucket := start; !bucket.After(bucketEnd); bucket = bucket.Add(step) {
+	for bucket := bucketStart; !bucket.After(bucketEnd); bucket = bucket.Add(step) {
 		unix := bucket.Unix()
 		pointByUnix[unix] = len(points)
 		points = append(points, CodexRelayKeyUsagePoint{
@@ -491,7 +490,7 @@ func (s *CodexRelayKeyService) GetUsageStatsForUser(userID string, id string, ra
 			AND created_at < ?
 		GROUP BY bucket_unix
 		ORDER BY bucket_unix
-	`, int64(step.Seconds()), int64(step.Seconds()), id, userID, userID, start.Format("2006-01-02 15:04:05"), queryEnd.Format("2006-01-02 15:04:05"))
+	`, int64(step.Seconds()), int64(step.Seconds()), id, userID, userID, start.Format(timeLayout), end.Format(timeLayout))
 	if err != nil {
 		return nil, err
 	}

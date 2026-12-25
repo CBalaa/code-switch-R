@@ -582,6 +582,10 @@ type userScopedCostService struct {
 }
 
 func (s *userScopedCostService) TodayUsage(ctx context.Context, platform string, provider string) ([]services.CostUsageItem, error) {
+	return s.TodayUsageByKey(ctx, platform, provider, "")
+}
+
+func (s *userScopedCostService) TodayUsageByKey(ctx context.Context, platform, provider, relayKeyID string) ([]services.CostUsageItem, error) {
 	if s == nil || s.base == nil {
 		return []services.CostUsageItem{}, nil
 	}
@@ -589,9 +593,12 @@ func (s *userScopedCostService) TodayUsage(ctx context.Context, platform string,
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.base.TodayUsageForUser(user.ID, platform, "")
-	if err != nil || s.poolService == nil {
-		return items, err
+	if s.poolService == nil {
+		return s.base.TodayUsageForUserByKey(user.ID, platform, provider, relayKeyID)
+	}
+	items, err := s.base.TodayUsageForUserByKey(user.ID, platform, "", relayKeyID)
+	if err != nil {
+		return nil, err
 	}
 	pools, err := s.poolService.ListAllPoolsForUser(user.ID)
 	if err != nil {

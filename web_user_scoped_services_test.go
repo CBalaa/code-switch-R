@@ -3,11 +3,15 @@ package main
 import (
 	"codeswitch/services"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/daodao97/xgo/xdb"
 )
 
 func TestUserScopedPoolSaveRejectsEnabledProxyWithoutCatalogNodes(t *testing.T) {
@@ -440,5 +444,52 @@ func testAccountPoolWithProxy(name string, proxyConfig *services.AccountPoolProx
 			Keys:              []services.AccountPoolKey{{APIKey: "sk-test"}},
 		},
 		ProxyConfig: proxyConfig,
+	}
+}
+
+func TestCostUsageByKeyRPCIsUserScoped(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := services.InitDatabase(); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		user, key string
+		tokens    int
+	}{
+		{"alice", "a", 10}, {"alice", "b", 20}, {"bob", "a", 40},
+	} {
+		_, err := xdb.New("request_log").Insert(xdb.Record{
+			"user_id": row.user, "relay_key_id": row.key, "platform": "claude", "provider": "demo",
+			"model": "test", "input_tokens": row.tokens, "http_code": 200, "created_at": time.Now().UTC().Format(time.DateTime),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry := newRPCRegistry()
+	registry.Register("codeswitch/services.CostService", &userScopedCostService{
+		base: services.NewCostService(), poolService: services.NewProviderPoolService(),
+	})
+	const method = "codeswitch/services.CostService.TodayUsage"
+	args := []json.RawMessage{json.RawMessage(`"claude"`), json.RawMessage(`"demo"`), json.RawMessage(`"a"`)}
+	if _, err := registry.Call(context.Background(), method+"ByKey", args); err == nil {
+		t.Fatal("accepted unauthenticated request")
+	}
+	ctx := contextWithAuthenticatedUser(context.Background(), &services.AuthenticatedUser{ID: "alice"})
+	for _, tc := range []struct {
+		name   string
+		count  int
+		tokens int64
+	}{
+		{method + "ByKey", 3, 10}, {method, 2, 30},
+	} {
+		result, err := registry.Call(ctx, tc.name, args[:tc.count])
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := result.([]services.CostUsageItem)
+		if len(items) != 1 || items[0].InputTokens != tc.tokens {
+			t.Fatalf("%s: unexpected usage %+v", tc.name, items)
+		}
 	}
 }

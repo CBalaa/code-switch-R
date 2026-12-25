@@ -50,6 +50,10 @@ func (cs *CostService) TodayUsage(platform string, provider string) ([]CostUsage
 }
 
 func (cs *CostService) TodayUsageForUser(userID string, platform string, provider string) ([]CostUsageItem, error) {
+	return cs.TodayUsageForUserByKey(userID, platform, provider, "")
+}
+
+func (cs *CostService) TodayUsageForUserByKey(userID, platform, provider, relayKeyID string) ([]CostUsageItem, error) {
 	loc := beijingLocation
 	start := startOfDay(time.Now().In(loc))
 	end := start.Add(24 * time.Hour)
@@ -85,6 +89,10 @@ func (cs *CostService) TodayUsageForUser(userID string, platform string, provide
 	if strings.TrimSpace(userID) != "" {
 		query += " AND user_id = ?"
 		args = append(args, strings.TrimSpace(userID))
+	}
+	if id := strings.TrimSpace(relayKeyID); id != "" {
+		query += " AND relay_key_id = ?"
+		args = append(args, id)
 	}
 	query += " GROUP BY platform, provider, model ORDER BY platform ASC, provider ASC, model ASC"
 
