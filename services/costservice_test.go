@@ -168,3 +168,81 @@ func TestCostServiceTodayUsageByKey(t *testing.T) {
 		}
 	}
 }
+
+func TestCostServiceTodayUsageUsesBillingModel(t *testing.T) {
+	cases := []struct {
+		name, stored, requested, response, want string
+	}{
+		{"upstream model wins", "mapped-model", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.1-sol"},
+		{"same model", "model-a", "model-a", "model-a", "model-a"},
+		{"numeric response", "mapped-model", "client-model", "12345678901234567890", "client-model"},
+		{"single digit response", "mapped-model", "client-model", "0", "client-model"},
+		{"trim numeric response", "mapped-model", "client-model", " 00123 ", "client-model"},
+		{"missing response", "mapped-model", "client-model", "", "client-model"},
+		{"blank response", "mapped-model", "client-model", "  ", "client-model"},
+		{"legacy row", "legacy-model", "", "", "legacy-model"},
+		{"numeric legacy response", "legacy-model", "", "1234", "legacy-model"},
+		{"trim model names", "mapped-model", " client-model ", " upstream-model ", "upstream-model"},
+		{"trim fallback", "mapped-model", " client-model ", "1234", "client-model"},
+		{"blank requested falls back", "legacy-model", "  ", "1234", "legacy-model"},
+		{"model includes digits", "client-model", "", "DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"},
+		{"numeric prefix is a name", "client-model", "", "123abc", "123abc"},
+		{"numeric suffix is a name", "client-model", "", "abc123", "abc123"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCostServiceTestDB(t)
+			insertCostLog(t, map[string]any{
+				"model": tc.stored, "requested_model": tc.requested, "response_model": tc.response,
+			})
+			items, err := NewCostService().TodayUsage("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != 1 || items[0].Model != tc.want || items[0].InputTokens != 1000 || items[0].TotalRequests != 1 {
+				t.Fatalf("billing usage = %+v, want model %q with original usage", items, tc.want)
+			}
+		})
+	}
+}
+
+func TestCostServiceTodayUsageGroupsByBillingModel(t *testing.T) {
+	setupCostServiceTestDB(t)
+	for _, row := range []map[string]any{
+		{"model": "mapped-a", "requested_model": "client-a", "response_model": "billed-a"},
+		{"model": "mapped-b", "requested_model": "client-b", "response_model": "billed-a"},
+		{"model": "mapped-c", "requested_model": "billed-a", "response_model": "1234"},
+		{"model": "mapped-a", "requested_model": "client-a", "response_model": "billed-b"},
+		{"model": "mapped-a", "requested_model": "client-a", "response_model": "billed-a", "exclude_from_total": 1},
+	} {
+		row["user_id"] = "alice"
+		row["relay_key_id"] = "key-a"
+		insertCostLog(t, row)
+	}
+	for _, row := range []map[string]any{
+		{"user_id": "bob", "relay_key_id": "key-a"},
+		{"user_id": "alice", "relay_key_id": "key-b"},
+		{"user_id": "alice", "relay_key_id": "key-a", "platform": "openai-chat"},
+		{"user_id": "alice", "relay_key_id": "key-a", "provider": "other"},
+		{"user_id": "alice", "relay_key_id": "key-a", "http_code": 500},
+		{"user_id": "alice", "relay_key_id": "key-a", "input_tokens": 0},
+		{"user_id": "alice", "relay_key_id": "key-a", "created_at": time.Now().AddDate(0, 0, -1).UTC().Format(timeLayout)},
+	} {
+		insertCostLog(t, row)
+	}
+	items, err := NewCostService().TodayUsageForUserByKey("alice", "claude", "provider-a", "key-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("groups = %+v", items)
+	}
+	for i, count := range []int64{3, 1} {
+		item := items[i]
+		if item.Model != []string{"billed-a", "billed-b"}[i] || item.TotalRequests != []int64{4, 1}[i] ||
+			item.InputTokens != 1000*count || item.OutputTokens != 2000*count || item.CacheCreateTokens != 3000*count ||
+			item.CacheReadTokens != 4000*count || item.ReasoningTokens != 5000*count {
+			t.Errorf("incorrect grouped usage: %+v", item)
+		}
+	}
+}

@@ -912,7 +912,7 @@
     "costs": {
       "eyebrow": "Today cost",
       "title": "Costs",
-      "description": "Estimate today's successful request cost from log tokens and provider pricing.",
+      "description": "Estimate today's successful request cost from log tokens and provider pricing. Use the upstream response model for pricing, falling back to the requested model when it is missing or contains only digits.",
       "query": "Query",
       "queryPrompt": "Set the filters, then click Query to load cost data.",
       "filters": {
