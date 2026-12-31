@@ -60,11 +60,17 @@ func (cs *CostService) TodayUsageForUserByKey(userID, platform, provider, relayK
 	queryStart := start.In(time.UTC).Format(timeLayout)
 	queryEnd := end.In(time.UTC).Format(timeLayout)
 
+	// Pick the billing model before grouping so aliases resolving to the same
+	// upstream model share one price and usage total. Numeric upstream IDs are
+	// not model names. Older logs may only have the legacy model column.
 	query := `
 		SELECT
 			COALESCE(platform, '') AS platform,
 			COALESCE(provider, '') AS provider,
-			COALESCE(model, '') AS model,
+			CASE
+				WHEN TRIM(response_model) GLOB '*[^0-9]*' THEN TRIM(response_model)
+				ELSE COALESCE(NULLIF(TRIM(requested_model), ''), model, '')
+			END AS billing_model,
 			COUNT(*) AS total_requests,
 			COALESCE(SUM(CASE WHEN COALESCE(exclude_from_total, 0) = 0 THEN input_tokens ELSE 0 END), 0) AS input_tokens,
 			COALESCE(SUM(CASE WHEN COALESCE(exclude_from_total, 0) = 0 THEN output_tokens ELSE 0 END), 0) AS output_tokens,
@@ -94,7 +100,7 @@ func (cs *CostService) TodayUsageForUserByKey(userID, platform, provider, relayK
 		query += " AND relay_key_id = ?"
 		args = append(args, id)
 	}
-	query += " GROUP BY platform, provider, model ORDER BY platform ASC, provider ASC, model ASC"
+	query += " GROUP BY platform, provider, billing_model ORDER BY platform ASC, provider ASC, billing_model ASC"
 
 	db, err := xdb.DB("default")
 	if err != nil {
